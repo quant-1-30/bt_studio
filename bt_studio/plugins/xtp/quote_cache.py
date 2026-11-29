@@ -1,9 +1,15 @@
+#! /usr/bin/env python3
+
 from __future__ import annotations
 
 import asyncio
 from array import array
+import logging
 import math
+import time
 from typing import Any, Optional, Sequence
+
+log = logging.getLogger(__name__)
 
 # END-labeled
 _TRADING_BARS = 240
@@ -12,6 +18,20 @@ _MORNING_END = 11 * 60 + 30
 _AFTERNOON_START = 13 * 60
 _AFTERNOON_END = 15 * 60
 _NAN = float("nan")
+
+SUB_ACK_TIMEOUT_S = 5.0
+SUB_ACK_POLL_S = 0.05
+
+
+class QuoteSubscribeError(RuntimeError):
+
+    def __init__(self, requested: int, failures: dict[str, tuple[int, str]]):
+        ticker, err = next(iter(failures.items()))
+        super().__init__(
+            f"quote subscribe failed for {len(failures)}/{requested} tickers, e.g. {ticker}: {err[0]} {err[1]}"
+        )
+        self.failures = failures
+
 
 # XTP exchange enum (matches XTP_EXCHANGE_TYPE in xtp_api_data_type.h).
 XTP_EXCHANGE_SH = 1       
@@ -37,6 +57,11 @@ def data_time_to_bar_idx(data_time: int) -> int:
     if _AFTERNOON_START < end_min <= _AFTERNOON_END:
         return 120 + (end_min - (_AFTERNOON_START + 1))
     return -1
+
+
+def _ack_ok(ack: Any) -> bool:
+    res = ack.get("result") if isinstance(ack, dict) else None
+    return isinstance(res, dict) and res.get("ret", 0) == 0
 
 
 class TopkQuoteCache:
@@ -74,6 +99,10 @@ class TopkQuoteCache:
         self._pump_task: Optional[asyncio.Task] = None
         self._ready = asyncio.Event()
 
+        self._subscribed = False
+        self.sub_results: dict[str, tuple[int, str]] = {}  # ticker -> (error_id, error_msg)
+        self.last_tick_time: float = 0.0
+
     def reset_day(self, ymd: int = 0) -> None:
         """Reset intraday 240-bar and cumulative counters cleanly on session rollover."""
         total_cells = self._n * _TRADING_BARS
@@ -92,15 +121,17 @@ class TopkQuoteCache:
 
     @staticmethod
     def _exchange_id(ticker: str) -> int:
-        # 北交所 (43/83/87/88/92 开头) 本 XTP SDK 无对应枚举, 显式返回 UNKNOWN
-        # 而不是误映射到深交所(2), 避免静默订阅到错误市场。
+        # 43/83/87/88/92 XTP SDK UNKNOWN
         if ticker.startswith(("43", "83", "87", "88", "92")):
             return XTP_EXCHANGE_UNKNOWN
-        # 上交所: 6xx A股/科创板, 5xx 基金/ETF, 9xx B股
+        # 6xx, 5xx ETF, 9xx B
         if ticker.startswith(("6", "5", "9")):
             return XTP_EXCHANGE_SH
-        # 深交所: 0xx/3xx A股/创业板, 2xx B股, 1xx 基金/ETF
+        # 0xx/3xx, 2xx B股, 1xx ETF
         return XTP_EXCHANGE_SZ
+
+    def _sub_specs(self) -> list[dict]:
+        return [{"ticker": t, "exchange_id": self._exchange_id(t)} for t in self.tickers]
 
     def on_depth_tick(self, md: dict[str, Any]) -> bool:
         """Ingest one XTP MarketData dict in O(1) time into C-double buffers."""
@@ -157,13 +188,30 @@ class TopkQuoteCache:
         self.ticks_ingested += 1
         return True
 
+    def on_elapsed(self) -> float:
+        return (time.time() - self.last_tick_time) if self.last_tick_time else float("inf")
+
     async def start(self) -> dict[str, Any]:
         """Register quote event stream first (zero-gap), then subscribe Top-K tickers."""
         await self.client.connect()
         self._pump_task = asyncio.create_task(self._pump_loop())
         await asyncio.wait_for(self._ready.wait(), timeout=self.client.timeout)
-        sub_specs = [{"ticker": t, "exchange_id": self._exchange_id(t)} for t in self.tickers]
-        return await self.client.call("quote.subscribe_market_data", {"tickers": sub_specs})
+        sub_specs = self._sub_specs()
+        ack = await self.client.call("quote.subscribe_market_data", {"tickers": sub_specs})
+        if not _ack_ok(ack):
+            raise RuntimeError(f"quote.subscribe_market_data failed ({len(sub_specs)} tickers): {ack!r}")
+        self._subscribed = True
+        await self._check_sub_results(sub_specs)
+        return ack
+
+    async def _check_sub_results(self, sub_specs: list[dict]) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + SUB_ACK_TIMEOUT_S
+        while len(self.sub_results) < len(sub_specs) and loop.time() < deadline:
+            await asyncio.sleep(SUB_ACK_POLL_S)
+        failed = {t: err for t, err in self.sub_results.items() if err[0]}
+        if failed:
+            raise QuoteSubscribeError(len(sub_specs), failed)
 
     async def stop(self) -> None:
         if self._pump_task:
@@ -173,6 +221,17 @@ class TopkQuoteCache:
             except asyncio.CancelledError:
                 pass
             self._pump_task = None
+        if not self._subscribed:
+            return
+        self._subscribed = False
+        
+        sub_specs = self._sub_specs()
+        try:
+            ack = await self.client.call("quote.unsubscribe_market_data", {"tickers": sub_specs})
+            if not _ack_ok(ack):
+                log.warning("quote.unsubscribe_market_data failed (%d tickers): %r", len(sub_specs), ack)
+        except Exception as e:  
+            log.warning("quote.unsubscribe_market_data failed (%d tickers): %s", len(sub_specs), e)
 
     async def _pump_loop(self) -> None:
         async for msg in self.client.subscribe("quote.subscribe_events", {}, idle_timeout=0.0):
@@ -183,8 +242,15 @@ class TopkQuoteCache:
             if res.get("subscribed"):
                 self._ready.set()
                 continue
-            if res.get("event") == "onDepthMarketData" and isinstance(res.get("data"), dict):
-                self.on_depth_tick(res["data"])
+            if res.get("event") == "onSubMarketData" and isinstance(res.get("data"), dict):
+                err = res.get("error") if isinstance(res.get("error"), dict) else {}
+                self.sub_results[res["data"].get("ticker", "")] = (
+                    int(err.get("error_id") or 0),
+                    str(err.get("error_msg") or ""),
+                )
+            elif res.get("event") == "onDepthMarketData" and isinstance(res.get("data"), dict):
+                if self.on_depth_tick(res["data"]):
+                    self.last_tick_time = time.time()
 
     def snapshot_bars(self, up_to_bar_idx: int = 239) -> dict[str, Any]:
         """Export causally forward-filled intraday bars [0..up_to_bar_idx] as columnar buffers."""
