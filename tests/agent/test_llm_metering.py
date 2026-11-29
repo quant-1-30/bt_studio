@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""LLM metering 模块行为锁定: 记账/恢复/预检熔断/异常透传/认证豁免。"""
 
 import json
 import os
@@ -35,6 +34,18 @@ class FakeInner(BaseLLMProvider):
 
 def _meter(tmp_path, budget=None):
     return LlmUsageMeter(budget_total=budget, ledger_dir=str(tmp_path))
+
+
+def test_llm_model_env_switches_zhipu_model(monkeypatch):
+    """回归: LLM_MODEL 环境变量可在 glm-5.3 / glm-5.3-flash 间切换, 无需改代码。"""
+    from bt_studio.agent.vendors import _build_single_provider
+
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "glm-5.3-flash")
+    assert _build_single_provider("zhipu").model == "glm-5.3-flash"
+
+    monkeypatch.delenv("LLM_MODEL")
+    assert _build_single_provider("zhipu").model == "glm-5.3"  # 默认回退
 
 
 def test_get_llm_provider_wraps_and_shares_meter(monkeypatch):
@@ -174,6 +185,47 @@ def test_bad_request_degrades_response_format_once(monkeypatch):
     monkeypatch.setattr(prov.client.chat.completions, "create", fake_create)
     assert prov.generate("x") == "ok"
     assert len(seen) == 2 and "response_format" in seen[0] and "response_format" not in seen[1]
+
+
+def test_max_tokens_preserved_on_response_format_retry(monkeypatch):
+    """回归: 参数降级重试 (去 response_format) 时不得清空 max_tokens —— 此前 kwargs={} 把上限一起抹掉,
+    重试请求裸奔、无输出安全上限。"""
+    prov = OpenAICompatibleProvider(api_key="k", base_url="http://localhost:1", model="m")
+    seen = []
+
+    class Err(Exception):
+        status_code = 400
+
+    def fake_create(**kw):
+        seen.append(dict(kw))
+        if "response_format" in kw:
+            raise Err("response_format unsupported")
+        return SimpleNamespace(usage=None, choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    monkeypatch.setattr(prov.client.chat.completions, "create", fake_create)
+    monkeypatch.setenv("LLM_MAX_TOKENS", "4096")
+    assert prov.generate("x") == "ok"
+    assert seen[0]["max_tokens"] == 4096
+    assert seen[1]["max_tokens"] == 4096  # 重试仍带上限
+
+
+def test_max_tokens_cap_applied(monkeypatch):
+    """回归: create() 必须带 max_tokens 安全上限 (默认 8192, LLM_MAX_TOKENS 可调), 防 reasoning 病态长篇。"""
+    prov = OpenAICompatibleProvider(api_key="k", base_url="http://localhost:1", model="m")
+    seen = []
+
+    def fake_create(**kw):
+        seen.append(dict(kw))
+        return SimpleNamespace(usage=None, choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+
+    monkeypatch.setattr(prov.client.chat.completions, "create", fake_create)
+    monkeypatch.setenv("LLM_MAX_TOKENS", "2048")
+    assert prov.generate("x") == "ok"
+    assert seen[0]["max_tokens"] == 2048
+
+    monkeypatch.delenv("LLM_MAX_TOKENS")
+    prov.generate("x")
+    assert seen[1]["max_tokens"] == 8192  # 默认回退
 
 
 def test_rate_limit_retries_with_backoff(monkeypatch):

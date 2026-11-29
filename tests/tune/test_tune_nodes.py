@@ -333,6 +333,29 @@ def test_prepare_macro_intramonth_date_mismatch_regenerates(tmp_path, monkeypatc
     assert len(calls) == 2, "同月内 end_date 从 20221116 推进到 20221117 时必须重新拉取"
 
 
+def test_macro_cache_superset_coverage_hit(tmp_path):
+    """回归: 缓存区间 ⊇ 请求区间时应命中 (如 2020..2025 缓存覆盖 2022..2025 请求), 不重新生成。"""
+    from bt_studio.utils.months import is_macro_cache_valid
+
+    dret = os.path.join(str(tmp_path), "global_daily.parquet")
+    days = [datetime.date(y, m, 1) for y in range(2022, 2026) for m in range(1, 13)]
+    pl.DataFrame({"sid": ["a"] * len(days), "day": days}).write_parquet(dret)
+    with open(dret + ".meta.json", "w") as f:
+        json.dump({
+            "fetch_start": 20200101,   # 缓存起点早于请求 (覆盖更宽)
+            "end_date": 20251231,
+            "benchmark": "1A0001",
+            "days_since_ipo": 120,
+            "min_amount_rank": 0.90,
+        }, f)
+
+    ok, missing = is_macro_cache_valid(dret, 20211001, 20251231, {
+        "start_date": 20220101, "end_date": 20251231,
+        "benchmark": "1A0001", "days_since_ipo": 120, "min_amount_rank": 0.90,
+    })
+    assert ok, f"超集缓存应覆盖子集请求, missing={missing}"
+
+
 # ---------------------------------------------------------------------------
 # M11b: 模型路径 legacy 回退 (utils.months)
 # ---------------------------------------------------------------------------

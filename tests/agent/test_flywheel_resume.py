@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""flywheel 断点续跑行为锁定: 步边界恢复 / pending 防重烧 / 指纹隔离。"""
 
 import json
 import os
@@ -107,8 +106,9 @@ def test_pending_resumes_without_llm_reburn(tmp_path, monkeypatch):
     assert not os.path.exists(fw2._pending_path())
 
 
-def test_run_resumes_remaining_steps_only(tmp_path, monkeypatch):
-    """断点续跑时 flywheel.run(n_steps=4) 只跑剩余步数 (4 - 2 = 2)。"""
+def test_run_treats_n_steps_as_per_run_budget(tmp_path, monkeypatch):
+    """n_steps 界定单次运行的步数 (7×24 的日边界是 token 预算, 不是生命周期步数):
+    step_counter=2 时 run(n_steps=4) 仍跑满 4 步, 且 barren 不触发早停。"""
     monkeypatch.setattr("bt_studio.agent.flywheel.LLM_RUN_DIR", str(tmp_path))
     h1 = StubHarness()
     fw1 = _fw(tmp_path, h1, fp="11" * 8)
@@ -119,8 +119,8 @@ def test_run_resumes_remaining_steps_only(tmp_path, monkeypatch):
     h2 = StubHarness()
     fw2 = _fw(tmp_path, h2, run_dir=fw1._run_dir, fp="11" * 8)
     fw2.run("t", None, None, n_steps=4)
-    assert h2.calls == 2
-    assert fw2._step_counter == 4
+    assert h2.calls == 4
+    assert fw2._step_counter == 6
 
 
 def test_fingerprint_mismatch_starts_fresh(tmp_path, monkeypatch):

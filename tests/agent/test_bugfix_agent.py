@@ -255,19 +255,22 @@ def test_stage2_failure_preserves_specific_reason_and_code(tmp_path, monkeypatch
 def test_eval_feature_on_grid_does_not_short_circuit_on_high_pval(monkeypatch):
     """第 1 个网格点 is_success 但 u_pval > gate 时不得提前 break 错失第 2 个显著网格点。"""
     import bt_studio.agent.harness as ew
-    from bt_studio.agent.harness import EvalResult
 
     calls = []
 
-    def _fake_eval(panel_lf, feat, cc, cfg):
+    def _fake_discover(panel_df, ds, m, cc):
+        return None, object(), [[0.0] * m]  # dummy motif
+
+    def _fake_eval(motifs, curves_2d, base_df, cfg, cc):
         calls.append(cfg["threshold_r"])
         if cfg["threshold_r"] == 0.55:
             # 第 1 点: 物理成功但 pval=0.35 > 0.10
-            return EvalResult(feature_name=feat, status="success", score=1.0, u_pval=0.35, config=cfg)
+            return {"status": "success", "metrics_score": 1.0, "u_pval": 0.35, "trigger_count": 10}
         # 第 2 点: 显著通过 pval=0.02 <= 0.10
-        return EvalResult(feature_name=feat, status="success", score=3.5, u_pval=0.02, config=cfg)
+        return {"status": "success", "metrics_score": 3.5, "u_pval": 0.02, "trigger_count": 10}
 
-    monkeypatch.setattr(ew, "evaluate_feature", _fake_eval)
+    monkeypatch.setattr(ew, "discover_motifs", _fake_discover)
+    monkeypatch.setattr(ew, "evaluate_motifs", _fake_eval)
     monkeypatch.setattr(ew, "extract_curves_from_panel", lambda lf, tc, cc: lf)
 
     dummy_df = pl.DataFrame({"day": [datetime.date(2024, 1, 2)], "sid": ["a"]})
@@ -417,6 +420,19 @@ def test_on_demand_walk_forward_lazy_fetch_and_early_stop(tmp_path, monkeypatch)
     # Fetch calls: (1) W1 [202401, 202402] (+warmup 202312) in single pass,
     # (2) W2 missing 202403 (+warmup 202402), (3) W3 missing 202404 (+warmup 202403)
     assert [end for _, end, _ in fetched_ranges] == [20240229, 20240331, 20240430]
+
+
+def test_stage1_prefilter_treats_warmup_nan_as_null():
+    """回归: TA-Lib 预热期在序列开头的少量 NaN 不得污染 std 使整列被判"死水"。
+    NaN 应归一为 null: std 只在有限值上算, NaN 计入 null_ratio (少量放行, 全 NaN 拦截)。"""
+    days = [datetime.date(2024, 1, 10)] * 300
+    warm = [float("nan")] * 14 + [1.0, 2.0, 3.0] * 95 + [1.0]  # 前 14 个 NaN 模拟 MFI 预热, 共 300 行
+    dead = [float("nan")] * 300
+    lf = pl.DataFrame({"day": days, "warm": warm, "dead": dead}).lazy()
+
+    stage1, survivors = harness_mod.run_stage1_prefilter(lf, ["warm", "dead"])
+    assert "warm" in survivors and stage1["warm"].passed
+    assert "dead" not in survivors and not stage1["dead"].passed
 
 
 if __name__ == "__main__":

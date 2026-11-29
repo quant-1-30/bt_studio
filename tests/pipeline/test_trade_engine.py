@@ -7,6 +7,7 @@ from array import array
 import polars as pl
 import pytest
 
+from bt_studio.plugins.xtp import QuoteSubscribeError
 from bt_studio.trade import (
     AutoExecutor,
     ExecMode,
@@ -47,11 +48,15 @@ class _MockClient:
 
 
 class _MockCache:
-    def __init__(self, ticker="600000", preclose=10.0, close=10.5):
+    def __init__(self, ticker="600000", preclose=10.0, close=10.5, feed_age=0.0):
         self.sid_to_idx = {ticker: 0}
         self.preclose = array("d", [preclose])
         self._ticker = ticker
         self._close = close
+        self._feed_age = feed_age
+
+    def on_elapsed(self) -> float:
+        return self._feed_age
 
     def snapshot_bars(self, up_to_bar_idx=239):
         cut = up_to_bar_idx + 1
@@ -259,3 +264,110 @@ def test_trade_engine_daily_plan_scores_once_then_drift_then_plan():
 
     assert plans == {"sell": [], "buy": []}
     assert calls == ["score", ("drift", "SCORED", 20261124), ("plan", "SCORED", quotes, snap, 20261124)]
+
+
+def test_run_stops_cache_when_start_raises(monkeypatch):
+    """回归: cache.start() 在有标的被拒 (订阅额度不足 / 代码不存在) 时抛错, run() 必须仍调用
+    cache.stop() (退订已订上的标的、释放 pump), 且异常照常向上抛而不是被吞掉。"""
+    calls = {"start": 0, "stop": 0}
+
+    class _FailingCache:  # 与 TopkQuoteCache(client, sids, hfq_scales) 同构造签名
+        def __init__(self, client, sids, hfq_scales):
+            pass
+
+        async def start(self):
+            calls["start"] += 1
+            raise QuoteSubscribeError(2, {"600001": (11200008, "tickers or sessions used up")})
+
+        async def stop(self):
+            calls["stop"] += 1
+
+    monkeypatch.setattr("bt_studio.plugins.xtp.TopkQuoteCache", _FailingCache)
+    eng = _engine(_MockClient())
+
+    with pytest.raises(QuoteSubscribeError, match="quote subscribe failed for 1/2 tickers"):
+        asyncio.run(eng.run(["600000", "600001"], {}, [20261126], lambda day: True))
+    assert calls == {"start": 1, "stop": 1}
+
+
+# ---------------------------------------------------------------------------
+# 行情新鲜度护栏 (第 7 项): 静默时跳过交易, 长时间静默则中止运行触发重启
+# ---------------------------------------------------------------------------
+
+def test_trigger_skips_trading_when_feed_stale():
+    """行情静默超过 skip 阈值 (但未到 abort) 时, 触发回调应直接跳过, 不生成计划、不下单。"""
+    eng = _engine(_MockClient())
+    cache = _MockCache(feed_age=60.0)
+    called = []
+
+    async def fake_entry(cache, day):  # 实例属性赋值 → 普通函数, 不绑定 self
+        called.append(day)
+
+    eng._on_entry = fake_entry
+    asyncio.run(eng._trigger(cache)(datetime.date(2026, 11, 26), "entry"))
+    assert called == []
+    assert eng.client.insert_calls == []
+
+
+def test_trigger_trades_when_feed_fresh():
+    """行情新鲜 (age <= skip) 时, 触发回调正常走 entry/exit。"""
+    eng = _engine(_MockClient())
+    cache = _MockCache(feed_age=1.0)
+    called = []
+
+    async def fake_entry(cache, day):
+        called.append(("entry", day))
+
+    eng._on_entry = fake_entry
+    asyncio.run(eng._trigger(cache)(datetime.date(2026, 11, 26), "entry"))
+    assert called == [("entry", datetime.date(2026, 11, 26))]
+
+
+def test_trigger_aborts_when_feed_silent_too_long():
+    """行情静默超过 abort 阈值时中止运行 (抛 RuntimeError), 交给外部 KeepAlive 拉起自愈。"""
+    eng = _engine(_MockClient())
+    cache = _MockCache(feed_age=99999.0)
+    with pytest.raises(RuntimeError, match="terminate and restart"):
+        asyncio.run(eng._trigger(cache)(datetime.date(2026, 11, 26), "entry"))
+
+
+def test_stale_thresholds_from_env(monkeypatch):
+    """新鲜度阈值可经环境变量覆盖; 非法值回退默认。"""
+    monkeypatch.setenv("BT_STALE_SKIP_S", "7.5")
+    monkeypatch.setenv("BT_STALE_ABORT_S", "90")
+    eng = _engine(_MockClient())
+    assert eng.stale_skip_seconds == 7.5
+    assert eng.stale_abort_seconds == 90.0
+
+    monkeypatch.setenv("BT_STALE_SKIP_S", "bad")
+    monkeypatch.delenv("BT_STALE_ABORT_S")
+    eng2 = _engine(_MockClient())
+    assert eng2.stale_skip_seconds == 10.0  # 默认
+    assert eng2.stale_abort_seconds == 300.0  # 默认
+
+
+def test_run_schedule_awaits_on_trigger(monkeypatch):
+    """回归: run_schedule 必须 await on_trigger。此前 on_trigger(...) 未被 await, 返回的协程被丢弃,
+    入口/退出的交易逻辑实际上从不执行 (也不报错)。"""
+    import datetime as _dt
+
+    import bt_studio.trade.engine as eng_mod
+
+    class _Sentinel(Exception):
+        pass
+
+    fired = []
+
+    async def on_trigger(day, kind):
+        fired.append((day, kind))
+        raise _Sentinel()
+
+    monkeypatch.setattr(eng_mod, "next_trigger", lambda triggers, now: (now + _dt.timedelta(seconds=0.01), "entry"))
+
+    async def drive():
+        task = asyncio.create_task(eng_mod.run_schedule([], lambda d: True, on_trigger))
+        with pytest.raises(_Sentinel):
+            await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(drive())
+    assert fired and fired[0][1] == "entry"
