@@ -121,7 +121,8 @@ async def _serve(port: int, ticks: list[dict]) -> None:
     try:
         while True:
             ident, rid, payload = await router.recv_multipart()
-            method = decode_payload(payload)["method"]
+            req = decode_payload(payload)
+            method = req["method"]
             if method == "ping":
                 await router.send_multipart([ident, rid, encode_response({"pong": True, "trader_started": True, "quote_started": True})])
                 await router.send_multipart([ident, rid, EOF])
@@ -130,15 +131,23 @@ async def _serve(port: int, ticks: list[dict]) -> None:
                 await router.send_multipart([ident, rid, encode_response({"subscribed": True})])
                 ev_ident, ev_rid = ident, rid
             elif method == "quote.subscribe_market_data":
-                # 先回 ack (让 client.start() 立即返回, 不阻塞在整批 tick 上)
+                # 先回 ack (让 client.start() 的应答校验立即通过, 不阻塞在整批 tick 上)
                 await router.send_multipart([ident, rid, encode_response({"ret": 0})])
                 await router.send_multipart([ident, rid, EOF])
-                # 再在 events 流上推 tick + EOF
+                # 再在 events 流上推逐只订阅回调 (真实 XTP 在 ack 之后回调) + tick + EOF
                 if ev_ident is not None:
+                    for spec in (req.get("params") or {}).get("tickers", []):
+                        await router.send_multipart(
+                            [ev_ident, ev_rid, encode_response(
+                                {"event": "onSubMarketData", "data": spec, "error": {"error_id": 0, "error_msg": ""}})]
+                        )
                     for t in ticks:
                         await router.send_multipart([ev_ident, ev_rid, encode_response({"event": "onDepthMarketData", "data": t})])
                     await router.send_multipart([ev_ident, ev_rid, EOF])
                     ev_ident = ev_rid = None
+            elif method == "quote.unsubscribe_market_data":
+                await router.send_multipart([ident, rid, encode_response({"ret": 0})])
+                await router.send_multipart([ident, rid, EOF])
     finally:
         router.close()
         ctx.term()

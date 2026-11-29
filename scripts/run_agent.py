@@ -8,8 +8,10 @@ import glob
 import io
 import os
 import pstats
+import shutil
+import subprocess
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import numpy as np
 import polars as pl
@@ -80,8 +82,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
     p.add_argument("--train-window", type=int, default=int(os.environ.get("TRAIN_WINDOW", PRODUCTION_COMMON_PARAMS["train_window"])), help="Walk-Forward training window (months)")
     p.add_argument("--oos-step", type=int, default=int(os.environ.get("OOS_STEP", PRODUCTION_COMMON_PARAMS["oos_step"])), help="Walk-Forward OOS step interval (months)")
     p.add_argument("--min-amount-rank", type=float, default=float(os.environ.get("MIN_AMOUNT_RANK", PRODUCTION_COMMON_PARAMS["min_amount_rank"])), help="Monthly causal avg_amount quantile cutoff (0.90 = Top 10%% liquid sids)")
-    p.add_argument("--steps", type=int, default=int(os.environ.get("AGENT_STEPS", "100")), help="Total RL flywheel iterations")
-    p.add_argument("--vendor", default=os.environ.get("LLM_PROVIDER", "zhipu"), help="LLM provider (zhipu | google | kimi | dummy)")
+    p.add_argument("--steps", type=int, default=int(os.environ.get("AGENT_STEPS", "500")), help="single run step limit (daily boundary defined by LLM_DAILY_TOKEN_BUDGET)")
+    p.add_argument("--vendor", default=os.environ.get("LLM_PROVIDER", "zhipu"), help="LLM provider (zhipu | deepseek | kimi | google | dummy)")
     p.add_argument("--stage3", choices=("spool", "off"), default=os.environ.get("AGENT_STAGE3", "off"))
     p.add_argument("--resume", choices=("auto", "off"), default=os.environ.get("RESUME", "auto"))
     p.add_argument("--target", default=DEFAULT_MINING_TARGET, help="Economic mining objective prompt")
@@ -151,8 +153,7 @@ def run_mining_flywheel(args: argparse.Namespace) -> None:
     run_dir = None
     if args.resume == "auto":
         for d in sorted(glob.glob(os.path.join(LLM_RUN_DIR, f"*_{run_fp[:8]}")), reverse=True):
-            st_obj = read_json_safe(os.path.join(d, "state.json"))
-            if isinstance(st_obj, dict) and int(st_obj.get("step_counter", 0)) < args.steps:
+            if isinstance(read_json_safe(os.path.join(d, "state.json")), dict):
                 run_dir = d
                 break
 
@@ -172,27 +173,47 @@ def run_mining_flywheel(args: argparse.Namespace) -> None:
     print(f"ReplayBuffer: {len(flywheel.buffer.successful_history)} success / {len(flywheel.buffer.failed_history)} failed")
 
 
+def _start_keep_awake() -> Optional[subprocess.Popen]:
+    if shutil.which("caffeinate") is None:
+        return None
+    try:
+        return subprocess.Popen(
+            ["caffeinate", "-i", "-w", str(os.getpid())],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        return None
+
+
 def main() -> None:
     args = build_cli_parser().parse_args()
-    if not args.profile:
-        run_mining_flywheel(args)
-        return
-
-    prof = cProfile.Profile()
+    keep = _start_keep_awake()
+    if keep is not None:
+        print("[run_agent] caffeinate -i 已就位 (7×24 期间阻止系统空闲休眠)", flush=True)
     try:
-        prof.enable()
-        run_mining_flywheel(args)
+        if not args.profile:
+            run_mining_flywheel(args)
+            return
+
+        prof = cProfile.Profile()
+        try:
+            prof.enable()
+            run_mining_flywheel(args)
+        finally:
+            prof.disable()
+            os.makedirs(LLM_PROFILE_DIR, exist_ok=True)
+            out = os.path.join(LLM_PROFILE_DIR, f"profile_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
+            stream = io.StringIO()
+            stats = pstats.Stats(prof, stream=stream)
+            stats.sort_stats("cumulative").print_stats(30)
+            stats.dump_stats(out.replace(".txt", ".pstats"))
+            with open(out, "w", encoding="utf-8") as f:
+                f.write(stream.getvalue())
+            print(f"\n[profile] Top-30 cumulative saved: {out}")
     finally:
-        prof.disable()
-        os.makedirs(LLM_PROFILE_DIR, exist_ok=True)
-        out = os.path.join(LLM_PROFILE_DIR, f"profile_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt")
-        stream = io.StringIO()
-        stats = pstats.Stats(prof, stream=stream)
-        stats.sort_stats("cumulative").print_stats(30)
-        stats.dump_stats(out.replace(".txt", ".pstats"))
-        with open(out, "w", encoding="utf-8") as f:
-            f.write(stream.getvalue())
-        print(f"\n[profile] Top-30 cumulative saved: {out}")
+        if keep is not None:
+            keep.terminate()
 
 
 if __name__ == "__main__":
