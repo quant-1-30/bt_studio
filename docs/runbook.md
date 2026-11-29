@@ -21,7 +21,31 @@ LLM_DAILY_TOKEN_BUDGET=500000 \
   --steps 100 --vendor zhipu --stage3 off --resume auto
 ```
 
-**旋钮**：`--start-date/--end-date`（默认 `20100101–20251231`）｜`--min-amount-rank`（默认 `0.90`，即每月因果成交额 Top 10%）｜`--train-window/--oos-step`（默认 `12/6` 个月）｜`--steps`（默认 `100`）｜`--stage3`（默认 `off`，仅写 `viable_features.json`）｜`--resume`（默认 `auto` 指纹匹配续跑）｜`LLM_DAILY_TOKEN_BUDGET`（调用前熔断）。
+**旋钮**：`--start-date/--end-date`（默认 `20100101–20251231`）｜`--min-amount-rank`（默认 `0.90`，即每月因果成交额 Top 10%）｜`--train-window/--oos-step`（默认 `12/6` 个月）｜`--steps`（默认 `100`，仅作单 run 生命周期上限，见 §1.1）｜`--stage3`（默认 `off`，仅写 `viable_features.json`）｜`--resume`（默认 `auto` 指纹匹配续跑）｜`LLM_DAILY_TOKEN_BUDGET`（调用前熔断）｜`LLM_MODEL`（切换 glm 模型，如 `glm-5.3-flash` 降本）。
+
+### 1.1 7×24 每日批次（launchd 常驻）
+
+不靠 `--steps` 常驻，改用**每日预算节流 + 次日定时续跑**：
+
+- `deploy/launchd/ai.btstudio.agent.plist`：`StartCalendarInterval`（每日 00:05）+ `KeepAlive{SuccessfulExit:false}` + `RunAtLoad=false`。
+- 每日 00:05 触发 `run_agent.py` → `RESUME=auto` 命中同指纹 `state.json` 续跑 → 逐 step 跑到 `LLM_DAILY_TOKEN_BUDGET` 耗尽 → `MeteredProvider.precheck` 抛 `BudgetExceeded` → `_save_state` → **exit(0) 干净停**。
+- 次日 00:05 再触发续跑（token 账本按机器本地日期分片，跨天自动清零）。
+- `KeepAlive` 只在**非 0 退出（崩溃）**时拉起；干净退出不拉起，等次日定时。
+- `--steps` 的作用仅是「单 run 生命周期上限 + resume 阈值」：`step_counter` 累积到 `steps` 后自动新开 run（`AGENT_WARM_START` 从 `viable_features.json` 注入先验），并非 7×24 的常驻机制——日停因是预算、续跑靠定时。
+
+### 1.2 LLM 接入：标准 API vs Coding Plan（端点别混）
+
+智谱有两套**互不通用、互不消耗额度**的接入，`run_agent` 必须用标准 API：
+
+| | 标准 API（✅ 用这个） | GLM Coding Plan（编程套餐） |
+|---|---|---|
+| 端点 | `https://open.bigmodel.cn/api/paas/v4` | `https://open.bigmodel.cn/api/coding/paas/v4` |
+| 计费 | 按量付费（余额/资源包） | 订阅制（Lite/Pro/Max，5h + 周积分额度） |
+| 用途 | 任意 API 调用 | **仅限官方编码工具**（Claude Code / Cline / OpenCode 等） |
+
+- 特征挖掘 prompt（金融因子 JSON 生成）**不是 coding 场景**；走 Coding 端点会触发排队/限流，且 glm-5.3 推理模型 + `json_mode` 会长时间不返回。
+- 2026-10-16 起 **API Key 分类型管理**：标准 API Key / 套餐 Key / 团队套餐 Key 三把互不通用；确认 `.env` 里是「标准 API Key」（否则标准端点走余额、余额不足报 `1113`）。
+- `.env` 正确写法：`LLM_PROVIDER=zhipu`（**不是** `glm-5.3`，那是模型名）｜`LLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4/`｜`LLM_MODEL=glm-5.3-flash`（非推理模型，快且省）。
 
 ## 2. 日常操作（面板）
 
