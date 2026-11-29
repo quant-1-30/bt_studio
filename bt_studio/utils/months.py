@@ -252,14 +252,19 @@ def is_macro_cache_valid(
 
     cached_months = retrieve_available_months(dret_path)
     missing_months = sorted(set(required_months) - set(cached_months))
-    if not cached_months or missing_months:
+    
+    # MACRO_CACHE_ALLOW_GAPS=1
+    allow_gaps = os.environ.get("MACRO_CACHE_ALLOW_GAPS", "0") == "1"
+    if not cached_months or (missing_months and not allow_gaps):
         return False, missing_months
+    if missing_months:
+        print(f"[macro cache] allow-gaps: 容忍 {len(missing_months)} 个缺口月份 {missing_months[:6]}")
 
     meta = read_json_safe(dret_path + ".meta.json")
     if isinstance(meta, dict):
         if (
-            int(meta.get("fetch_start", 0)) != int(fetch_start)
-            or int(meta.get("end_date", 0)) != int(end_date)
+            int(meta.get("fetch_start", 0)) > int(fetch_start)
+            or int(meta.get("end_date", 0)) < int(end_date)
             or str(meta.get("benchmark", "")) != str(common_config.get("benchmark", ""))
             or int(meta.get("days_since_ipo", -1)) != int(common_config.get("days_since_ipo", 120))
             or float(meta.get("min_amount_rank", 0.90)) != float(common_config.get("min_amount_rank", 0.90))

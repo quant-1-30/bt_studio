@@ -29,7 +29,7 @@ TUNE_COLLAPSE_DIR = os.path.join(TUNE_BASE_DIR, "collapse")
 # --- cache --------------------------------------------------------------- #
 BT_STUDIO_VERSION = "0.2.1"
 RAW_PIT_VERSION = "v2"
-EVAL_LOGIC_VERSION = "v3"
+EVAL_LOGIC_VERSION = "v6"
 RAW_PIT_DIR = os.path.join(CACHE_ROOT, "bars", RAW_PIT_VERSION)  
 EVAL_CACHE_ROOT = os.path.join(CACHE_ROOT, "evals")
 MONITOR_DB = os.path.join(CACHE_ROOT, "monitor.sqlite")
@@ -53,6 +53,11 @@ TRADING_BARS_PER_DAY = 240        # standard intraday 1-min bars per trading day
 TRADING_DAYS_PER_MONTH = 20       # approximate A-share trading days per calendar month
 DEFAULT_WARMUP_MONTHS = 3         # default rolling feature / universe warmup months
 DEFAULT_EXCLUDE_BARS = 10         # default pre-close bars masked after signal entry
+
+# Live quote freshness guard (trade engine): transient skip vs persistent abort.
+QUOTE_STALE_SKIP_SECONDS = 10.0   # quote age > this → skip this trigger (no trade on stale data)
+QUOTE_STALE_ABORT_SECONDS = 300.0 # quote age > this → abort (data link dead, restart via plist)
+SCHEDULE_POLL_SECONDS = 1.0       # run_schedule polling interval
 
 MORNING_FIRST_MINUTE = 9 * 60 + 31     # 09:31 (END-labeled bar 0)
 MORNING_LAST_MINUTE = 11 * 60 + 30     # 11:30 (END-labeled bar 119)
@@ -105,6 +110,7 @@ EVAL_SEMANTIC_KEYS = (
     "T1_rets", "decay_minutes", "eps", "exclude_bars",
     "dtw_window_frac", "ranking_window", "topk", "trigger",
     "alternative", "min_excess_ret", "seed", "max_t1_missing_ratio",
+    "contrast_alpha", "contrast_min_auc", "min_valid_sample_ratio",
 )
 
 TASK_DIR_KEYS = (

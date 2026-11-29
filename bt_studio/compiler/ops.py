@@ -11,6 +11,9 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 ExprLike = Union[str, int, float, bool, pl.Expr]
 
+# MAD → σ 
+_MAD_TO_SIGMA = 1.4826
+
 
 # ---------------------------------------------------------------------------
 # Internal helpers
@@ -225,7 +228,7 @@ def _cs_zscore(expr: ExprLike) -> pl.Expr:
     cs_keys = ["day", "bar_idx"]
     med = base.median().over(cs_keys)
     mad = (base - med).abs().median().over(cs_keys)
-    scale = 1.4826 * mad
+    scale = _MAD_TO_SIGMA * mad
 
     z = pl.when(mad < 1e-7).then(0.0).otherwise((base - med) / scale)
     return z.clip(-3.0, 3.0)

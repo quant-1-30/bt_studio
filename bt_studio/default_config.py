@@ -65,6 +65,11 @@ PRODUCTION_COMMON_PARAMS: Dict[str, Any] = {
     },
     "eps": 1e-8,
 
+    # contrast gate
+    "contrast_alpha": 0.05,           # Mann-Whitney 
+    "contrast_min_auc": 0.55,         # AUROC (winner / loss)
+    "min_valid_sample_ratio": 0.01,   
+
     # Ray Tune scheduling & resources
     "num_workers": 12,
     "n_startup_trials": 20,

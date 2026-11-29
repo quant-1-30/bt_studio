@@ -7,9 +7,15 @@ import datetime
 import logging
 import os
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
-from bt_studio.constant import BEIJING_UTC_OFFSET_SEC, SESSION_OPEN_MINUTE
+from bt_studio.constant import (
+    BEIJING_UTC_OFFSET_SEC,
+    QUOTE_STALE_ABORT_SECONDS,
+    QUOTE_STALE_SKIP_SECONDS,
+    SCHEDULE_POLL_SECONDS,
+    SESSION_OPEN_MINUTE,
+)
 from bt_studio.utils.math_func import entry_bar_clock
 from bt_studio.utils.sid import sid_to_str
 
@@ -20,7 +26,12 @@ from .strategy import FsmStrategy, exit_stage_from_minutes
 
 log = logging.getLogger(__name__)
 
-_POLL_SECONDS = 1.0
+
+def _as_seconds(value: Any, default: float) -> float:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return default
 
 Trigger = Tuple[datetime.time, str]
 
@@ -52,7 +63,7 @@ def next_trigger(triggers: List[Trigger], now: datetime.datetime) -> Optional[Tu
 async def run_schedule(
     triggers: List[Trigger],
     is_trading_day: Callable[[datetime.date], bool],
-    on_trigger: Callable[[datetime.date, str], None],
+    on_trigger: Callable[[datetime.date, str], Awaitable[None]],
 ) -> None:
     """Await each trigger on trading days, firing ``on_trigger(date, kind)``.
 
@@ -62,15 +73,15 @@ async def run_schedule(
     while True:
         now = datetime.datetime.now()
         if not is_trading_day(now.date()):
-            await asyncio.sleep(_POLL_SECONDS)
+            await asyncio.sleep(SCHEDULE_POLL_SECONDS)
             continue
         target = next_trigger(triggers, now)
         if target is None:
-            await asyncio.sleep(_POLL_SECONDS)
+            await asyncio.sleep(SCHEDULE_POLL_SECONDS)
             continue
         dt, kind = target
         await asyncio.sleep((dt - now).total_seconds())
-        on_trigger(dt.date(), kind)
+        await on_trigger(dt.date(), kind)
 
 
 class TradeEngine:
@@ -97,6 +108,15 @@ class TradeEngine:
         mode = self.cc.get("exec_mode") or os.environ.get("BT_LIVE_EXEC_MODE", ExecMode.MANUAL)
         auto_allowed = bool(self.cc.get("auto_allowed", False)) or os.environ.get("BT_LIVE_AUTO_ALLOWED", "") == "1"
         self.executor = make_executor(mode, client, auto_allowed=auto_allowed)
+        
+        self.stale_skip_seconds = _as_seconds(
+            self.cc.get("stale_skip_s", os.environ.get("BT_STALE_SKIP_S", QUOTE_STALE_SKIP_SECONDS)),
+            QUOTE_STALE_SKIP_SECONDS,
+        )
+        self.stale_abort_seconds = _as_seconds(
+            self.cc.get("stale_abort_s", os.environ.get("BT_STALE_ABORT_S", QUOTE_STALE_ABORT_SECONDS)),
+            QUOTE_STALE_ABORT_SECONDS,
+        )
 
     # ------------------------------------------------------------------
     # delegate strategy brain
@@ -206,6 +226,15 @@ class TradeEngine:
 
     def _trigger(self, cache):
         async def handle(day, kind):
+            
+            age = cache.on_elapsed()
+            if age > self.stale_skip_seconds:
+                if age > self.stale_abort_seconds:
+                    raise RuntimeError(
+                        f"silent {age:.0f}s (>{self.stale_abort_seconds:.0f}s), terminate and restart by plist"
+                    )
+                log.warning("silent %.0fs (>%.0fs), skip this %s trigger (no trade)", age, self.stale_skip_seconds, kind)
+                return
             if kind == "entry":
                 await self._on_entry(cache, day)
             else:
@@ -257,18 +286,20 @@ class TradeEngine:
         from bt_studio.plugins.xtp import TopkQuoteCache
 
         cache = TopkQuoteCache(self.client, sids, hfq_scales)
-        await cache.start()
-        self._cache = cache
-        self.strategy.pnc._start([int(d) for d in trading_days])
-        watch = asyncio.create_task(self._watch_trades())
-        mtm = asyncio.create_task(self._mark_to_market())
+        watch = mtm = None
         try:
+            await cache.start()
+            self._cache = cache
+            self.strategy.pnc._start([int(d) for d in trading_days])
+            watch = asyncio.create_task(self._watch_trades())
+            mtm = asyncio.create_task(self._mark_to_market())
             await run_schedule(intraday_triggers(self.cc), is_trading_day, self._trigger(cache))
         finally:
             for task in (watch, mtm):
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+                if task is not None:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
             await cache.stop()
