@@ -4,6 +4,8 @@ import polars as pl
 import numpy as np
 from typing import List, Dict, Any, Optional
 
+from scipy.stats import mannwhitneyu
+
 from .astc import compute_dtw_distances
 from bt_studio.pipeline.metrics import HPOScoreInputs, calculate_hpo_score
 from bt_studio.pipeline.preprocess.macro import compute_macro_states
@@ -127,6 +129,56 @@ def prepare_fsm_base_df(
     ])
 
 
+def _direction_pool_mask(base_df: pl.DataFrame, common_config: dict, top: bool) -> np.ndarray:
+    """mask (pos top=True / neg top=False)
+    """
+    raw = base_df["raw_trajectory"].fill_null(np.nan).to_numpy()
+    rank = base_df["rank_trajectory"].fill_null(0.5).to_numpy()
+    pos_quantile = float(common_config.get("positive_motif_quantile", 0.70))
+    sign = -1.0 if common_config.get("alternative", "greater") == "less" else 1.0
+    dir_raw = sign * raw
+    dir_rank = (1.0 - rank) if sign < 0 else rank
+    if top:
+        return np.isfinite(dir_raw) & (dir_rank >= pos_quantile) & (dir_raw > 0.0)
+    return np.isfinite(dir_raw) & (dir_rank <= 1.0 - pos_quantile) & (dir_raw < 0.0)
+
+
+def positive_pool_mask(base_df: pl.DataFrame, common_config: dict) -> np.ndarray:
+    return _direction_pool_mask(base_df, common_config, top=True)
+
+
+def negative_pool_mask(base_df: pl.DataFrame, common_config: dict) -> np.ndarray:
+    return _direction_pool_mask(base_df, common_config, top=False)
+
+
+def contrast_gate(
+    eval_df: pl.DataFrame,
+    common_config: dict,
+) -> tuple[bool, str]:
+    """Mann-Whitney U / AUROC
+    """
+    pos_mask = positive_pool_mask(eval_df, common_config)
+    neg_mask = negative_pool_mask(eval_df, common_config)
+    dist = eval_df["distance"].to_numpy().astype(np.float64)
+    finite = dist[np.isfinite(dist)]
+    rank_key = np.where(np.isfinite(dist), dist, float(finite.max()) + 1.0)
+
+    dist_pos = rank_key[pos_mask]
+    dist_neg = rank_key[neg_mask]
+    if dist_pos.size < 10 or dist_neg.size < 10:
+        return False, f"motif val too low: {dist_pos.size}/{dist_neg.size})"
+
+    u, pval = mannwhitneyu(dist_pos, dist_neg, alternative="less")
+    auroc = u / (dist_pos.size * dist_neg.size)
+    alpha = float(common_config.get("contrast_alpha", 0.05))
+    min_auc = float(common_config.get("contrast_min_auc", 0.55))
+    if auroc >= min_auc and pval <= alpha:
+        return True, ""
+    return False, (
+        f"motif pval (AUROC={auroc:.3f} < {min_auc} or Mann-Whitney p={pval:.3f} > {alpha})"
+    )
+
+
 def evaluate_and_build_fsm(
     panel_df: pl.DataFrame,
     curves_2d: np.ndarray,
@@ -166,6 +218,7 @@ def evaluate_and_build_fsm(
 
     triggers = eval_df.filter(pl.col("distance") <= threshold_d)
     complementary_df = eval_df.filter(pl.col("distance") > threshold_d)
+    valid_sample_ratio = triggers.height / max(eval_df.height, 1)
 
     if triggers.height < common_config["trigger"]:
         return {
@@ -180,6 +233,22 @@ def evaluate_and_build_fsm(
             "fsm_matrix": extract_fsm_matrix(triggers, target_states, target_names),
             "trigger_count": triggers.height,
             "learned_motif": np.round(motif, 6).tolist(),
+        }
+
+    min_sample_ratio = float(common_config.get("min_valid_sample_ratio", 0.0))
+    if valid_sample_ratio < min_sample_ratio:
+        return {
+            "status": "failed",
+            "reason": f"trigger {valid_sample_ratio:.2%} < min_valid_sample_ratio {min_sample_ratio:.2%} (稀有形状, 疑似过拟合)",
+            "metrics_score": -500.0,
+        }
+
+    contrast_ok, contrast_reason = contrast_gate(eval_df, common_config)
+    if not contrast_ok:
+        return {
+            "status": "failed",
+            "reason": contrast_reason,
+            "metrics_score": -500.0,
         }
 
     # Fail-fast statistical & economic gates BEFORE computing FSM transition matrix & autocorr
@@ -238,7 +307,6 @@ def evaluate_and_build_fsm(
         }
 
     u_pval = daily_paired_pval(triggers, complementary_df, common_config["alternative"])
-    valid_sample_ratio = triggers.height / max(eval_df.height, 1)
     autocorr = daily_trigger_autocorr(eval_df)
     fsm_matrix = extract_fsm_matrix(triggers, target_states, target_names)
 

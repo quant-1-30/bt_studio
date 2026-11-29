@@ -129,7 +129,8 @@ def _chunk_dtw_nb(
 
 
 def prepare_curves(panel_df: pl.DataFrame, tune_config: dict, common_config: dict) -> np.ndarray:
-    """Convert fixed-length lag_0 list column into a 2D (N, bars_per_day) float64 array with right-tail NaN causal masking."""
+    """Convert fixed-length lag_0 list column into a 2D float64 curve matrix.
+    """
     if panel_df.height == 0:
         return np.empty((0, 0), dtype=np.float64)
 
@@ -143,12 +144,14 @@ def prepare_curves(panel_df: pl.DataFrame, tune_config: dict, common_config: dic
         copy=True,
     )
 
-    exclude_bars = int(common_config.get("exclude_bars", 0))
-    if exclude_bars > 0:
-        keep_bars = causal_keep_bars(common_config, downsample=ds)
-        n_mask = max(0, bars_per_day - keep_bars)
-        if n_mask > 0:
-            curves_2d[:, -n_mask:] = np.nan
+    keep_bars = causal_keep_bars(common_config, downsample=ds)  # exclude_bars=0 时 == bars_per_day
+    n_mask = max(0, bars_per_day - keep_bars)
+    if n_mask > 0:
+        curves_2d[:, -n_mask:] = np.nan
+
+    m = int(tune_config.get("m", 0) or 0)
+    if 0 < m < keep_bars:
+        curves_2d = curves_2d[:, keep_bars - m : keep_bars]
 
     return curves_2d
 
