@@ -129,9 +129,17 @@ def build_system_prompt(max_depth: int = 4) -> str:
         3. **横截面相对强弱 (Cross-Sectional Neutralization)**: 单股时序特征易受宏观 Beta 干扰。**截面标准化算子 (如 cs_demean, cs_zscore, cs_rank) 必须且只能作为 Recipe 模式的最后一步物化**;单行 AST 内直接嵌套截面算子会被编译器严厉拒绝。
         4. **适配下游 Motif + Z-Normalized DTW 形态引擎 & 交易时点契约**:
            - 系统在 T 日尾盘入场截断点 (由 `exclude_bars` 配置控制) 截断日内特征曲线，通过 Matrix Profile 与 Z-Score 归一化 DTW 寻找高频重复波形，预测 **T 日尾盘入场 → T+1 早盘各目标窗口出场** 的超额收益。
-           - **波形连续性硬约束**: 最终输出特征必须具有连续、平滑且有局部起伏的日内波形（善用 `ema`、`mean`、`zscore`、`rank`）；**禁止将 `gte`/`lte` 二值阶跃输出作为最终特征**（Z-Score 归一化后退化为死水或尖刺，导致 DTW 无法匹配触发），**禁止直接输出未归一化的纯单调累加列**（如裸 `cum_sum(amount)`）。
-           - **`log` 与 `sqrt` 定义域守卫 (`x <= 0 -> Null`)**: `log(x)` 仅对严格正数 `x > 0` 有效（`x <= 0` 会自动置为 `Null`）；**严禁对可取零或负值的列（如 `delta`、`roc`、`cs_demean`、`cs_zscore`、`ofi`）直接套用 `log` 或 `sqrt`**，否则将产生大量 `Null` 被 Stage 1 直接拦截（仅对 `volume`、`amount`、价格比值或 `abs(x)` 正值序列使用）。
+           - **波形连续性硬约束**: 最终输出特征必须具有连续、平滑且有局部起伏的日内波形（善用 `ema`、`mean`、`zscore`、`rank`); **禁止将 `gte`/`lte` 二值阶跃输出作为最终特征**（Z-Score 归一化后退化为死水或尖刺，导致 DTW 无法匹配触发），**禁止直接输出未归一化的纯单调累加列**（如裸 `cum_sum(amount)`）。
+           - **`log` 与 `sqrt` 定义域守卫 (`x <= 0 -> Null`)**: `log(x)` 仅对严格正数 `x > 0` 有效（`x <= 0` 会自动置为 `Null`); **严禁对可取零或负值的列（如 `delta`、`roc`、`cs_demean`、`cs_zscore`、`ofi`）直接套用 `log` 或 `sqrt`**，否则将产生大量 `Null` 被 Stage 1 直接拦截（仅对 `volume`、`amount`、价格比值或 `abs(x)` 正值序列使用）。
         5. **拒绝无意义过拟合**: 严禁拼接无经济学直觉的任意常数浮点“魔数”。
+
+        【尾盘 (14:30 后) / 隔夜专项强信号模板库 (均为已验证可编译的高胜率结构; 可在此基础上做平滑/截面中性化/参数微调, 不要原样重复提交)】:
+        - 尾盘订单流失衡 (OFI, 知情资金方向; 尾盘净买入方向具隔夜惯性): `mean(mul(sign(delta(close,1)), volume), 5)`
+        - 尾盘价量同步/背离 (价涨量增确认 vs 价涨量缩背离): `corr(close, volume, 10)`
+        - 尾盘成交额放大 (资金异动, 提示次日延续或反转): `div(amount, mean(amount, 20))`
+        - 动量加速度 (尾盘拉升/跳水前兆): `delta(delta(close, 3), 1)`
+        - 收盘价相对日内成交均价位置 (买方主导程度): `div(sub(close, div(amount, volume)), div(amount, volume))`
+        用法: 上述均为单行 AST; 若需截面中性化, 用模式 B Recipe 把模板作为最后一步 `cs_demean/cs_zscore/cs_rank` 的输入; 若需平滑, 外层套 `ema/mean/zscore/rank`。
 
         【AST 结构语法规则 (硬性工业级约束, 违规当场拒绝)】:
         1. 顶层必须输出合法标准 JSON, 包含 `"hypothesis_id"`, `"economic_reasoning"` 和 `"sub_features"`。
@@ -204,7 +212,6 @@ def _render_family_stats(
     successful_history: List[Dict[str, Any]],
     failed_history: List[Dict[str, Any]],
 ) -> Optional[str]:
-    """同族探索饱和度: 已充分探索的族应换机制, 防止 LLM 在同结构上打转。"""
     fam: Dict[str, Dict[str, Any]] = {}
 
     def _collect(items: List[Dict[str, Any]], kind: str) -> None:
@@ -248,6 +255,7 @@ _FAILURE_PRESCRIPTIONS: Dict[str, str] = {
     "STAGE1_NULL": "缺失率过高 (>20%)，请减小滚动窗口 N 或避免过多分母趋零的链式除法",
     "STAGE1_DEAD": "方差接近 0 (死水特征)，请勿将 gte/lte 二值结果作为最终输出，改用连续量价算子",
     "STAGE2_TRIGGER": "DTW 形态触发次数不足 (<30)，说明曲线过于尖锐或噪声过大，请用 ema/mean/zscore/rank 做平滑归一",
+    "STAGE2_CONTRAST": "触发集判别力不足 (AUROC≈0.5, 未显著偏离基线)。该特征形态不区分赢家/输家，请更换算子机制或经济逻辑",
     "STAGE2_ECON": "统计触发但真实超额收益 bp 不足，请结合成交额放大 (amount)、波动率 (atr/std) 或订单流 (ofi) 增强尾盘弹性",
     "STAGE2_PVAL": "跨交易日配对显著性不足 (u_pval > 0.10)，建议在 Recipe 末步增加 cs_zscore/cs_demean/cs_rank 剥离市场 Beta",
 }
@@ -360,6 +368,8 @@ def build_rl_context_prompt(
 
     sections.append(
         "请结合上述场景目标与经验反馈，构建一个逻辑清晰、结构合规的全新特征假设，并输出严格规范的 JSON。"
+        "要求:economic_reasoning 控制在 200 字以内、直击经济直觉要点，不要长篇展开；"
+        "直接输出 JSON,不要任何额外文字。"
     )
 
     return "\n".join(sections)

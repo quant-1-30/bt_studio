@@ -1,5 +1,4 @@
 #! /usr/bin/env python3
-"""Two-stage feature evaluation harness: AST compilation -> Stage 1 physical prefilter -> Stage 2 walk-forward grid evaluation."""
 
 from __future__ import annotations
 
@@ -27,7 +26,7 @@ from bt_studio.constant import (
     FEATURE_DIR,
     MIN_WINDOW_PASS_RATIO,
 )
-from bt_studio.pipeline.patterns import discover_fsm_pattern
+from bt_studio.pipeline.patterns import discover_fsm_pattern, discover_motifs, evaluate_motifs
 from bt_studio.pipeline.preprocess import prepare_tick
 from bt_studio.pipeline.preprocess.panel import build_static_panel, extract_curves_from_panel
 from bt_studio.schema import (
@@ -39,6 +38,7 @@ from bt_studio.schema import (
 from bt_studio.utils.io import (
     atomic_save_parquet,
     build_eval_cache_locator,
+    collect_lazy_safe,
     compute_eval_data_fingerprint,
     eval_cache_load,
     eval_cache_save,
@@ -84,9 +84,11 @@ def run_stage1_prefilter(
     def _stats_row(names: List[str]) -> dict:
         exprs = [pl.len().alias("_total_len")]
         for n in names:
+            # avoid std(std=NaN) to NaN
+            col = pl.col(n).fill_nan(None)
             exprs += [
-                pl.col(n).null_count().alias(f"{n}_null"),
-                pl.col(n).std().alias(f"{n}_std"),
+                col.null_count().alias(f"{n}_null"),
+                col.std().alias(f"{n}_std"),
             ]
         return stats_lf.select(exprs).collect(engine="streaming").row(0, named=True)
 
@@ -120,6 +122,33 @@ def run_stage1_prefilter(
 # Stage 2: Grid Evaluation & Multiprocess Window Workers
 # ---------------------------------------------------------------------------
 
+def _result_to_eval(feature_col: str, result: dict, cfg: dict, elapsed_s: float = 0.0) -> EvalResult:
+    """discover/evaluate dict  → EvalResult """
+    if result and result.get("status") == "success":
+        raw_score = result.get("metrics_score")
+        raw_pval = result.get("u_pval")
+        return EvalResult(
+            feature_name=feature_col,
+            status="success",
+            score=float(raw_score) if raw_score is not None else -500.0,
+            u_pval=float(raw_pval) if raw_pval is not None else 1.0,
+            trigger_count=int(result.get("trigger_count") or 0),
+            valid_sample_ratio=float(result.get("valid_sample_ratio") or 0.0),
+            autocorr=float(result.get("autocorr") or 0.0),
+            elapsed_s=elapsed_s,
+            fsm_matrix=result.get("fsm_matrix"),
+            learned_motif=result.get("learned_motif"),
+            config=cfg,
+        )
+    return EvalResult(
+        feature_name=feature_col,
+        status="failed",
+        reason=str(result.get("reason", "unknown") if result else "empty_result"),
+        elapsed_s=elapsed_s,
+        config=cfg,
+    )
+
+
 def evaluate_feature(
     panel_lf: pl.LazyFrame,
     feature_col: str,
@@ -133,32 +162,7 @@ def evaluate_feature(
         default_tune_cfg = resolve_search_hyperparams(cfg)
         local_common = dict(common_config, feature_col=feature_col)
         result = discover_fsm_pattern(panel_lf, default_tune_cfg, local_common)
-        elapsed = time.perf_counter() - t0
-
-        if result and result.get("status") == "success":
-            raw_score = result.get("metrics_score")
-            raw_pval = result.get("u_pval")
-            return EvalResult(
-                feature_name=feature_col,
-                status="success",
-                score=float(raw_score) if raw_score is not None else -500.0,
-                u_pval=float(raw_pval) if raw_pval is not None else 1.0,
-                trigger_count=int(result.get("trigger_count") or 0),
-                valid_sample_ratio=float(result.get("valid_sample_ratio") or 0.0),
-                autocorr=float(result.get("autocorr") or 0.0),
-                elapsed_s=elapsed,
-                fsm_matrix=result.get("fsm_matrix"),
-                learned_motif=result.get("learned_motif"),
-                config=default_tune_cfg,
-            )
-
-        return EvalResult(
-            feature_name=feature_col,
-            status="failed",
-            reason=str(result.get("reason", "unknown") if result else "empty_result"),
-            elapsed_s=elapsed,
-            config=default_tune_cfg,
-        )
+        return _result_to_eval(feature_col, result, default_tune_cfg, elapsed_s=time.perf_counter() - t0)
     except Exception as exc:
         return EvalResult(
             feature_name=feature_col,
@@ -177,25 +181,50 @@ def eval_feature_on_grid(
     combos_by_ds: Dict[int, List[dict]],
 ) -> EvalResult:
     max_pval_gate = float(common_config.get("stage2_max_pval", common_config.get("u_pval", 0.1)))
-    panel_cache: Dict[int, pl.LazyFrame] = {}
     best_fallback: Optional[EvalResult] = None
     last_failed: Optional[EvalResult] = None
 
     for ds, ds_combos in combos_by_ds.items():
-        if ds not in panel_cache:
-            local_cc = dict(common_config, feature_col=feat)
+        local_cc = dict(common_config, feature_col=feat)
+        try:
             curve_lf = extract_curves_from_panel(window_lf, {"downsample": ds}, local_cc)
-            panel_cache[ds] = curve_lf.join(static_df.lazy(), on=["day", "sid"], how="inner")
-        panel_lf = panel_cache[ds]
+            panel_df = collect_lazy_safe(curve_lf.join(static_df.lazy(), on=["day", "sid"], how="inner"))
+        except Exception as exc:
+            last_failed = EvalResult(feature_name=feat, status="failed", reason=f"Exception: {exc!r}")
+            continue
+        if panel_df.height == 0:
+            continue
+
+        # discovery (curves_2d / base_df / STUMPY) depends, m) and threshold_r share
+        by_m: Dict[int, List[dict]] = {}
         for combo in ds_combos:
-            r = evaluate_feature(panel_lf, feat, common_config, combo)
-            if r.is_success:
-                if r.u_pval <= max_pval_gate:
-                    return r
-                if best_fallback is None or r.u_pval < best_fallback.u_pval:
-                    best_fallback = r
-            else:
-                last_failed = r
+            cfg = resolve_search_hyperparams(combo)
+            by_m.setdefault(cfg["m"], []).append(cfg)
+
+        for m, cfgs in by_m.items():
+            try:
+                curves_2d, base_df, motifs = discover_motifs(panel_df, int(ds), m, common_config)
+            except Exception as exc:
+                last_failed = EvalResult(feature_name=feat, status="failed", reason=f"Exception: {exc!r}")
+                continue
+            if base_df is None:
+                last_failed = EvalResult(feature_name=feat, status="failed", reason="panel has no raw_* target columns")
+                continue
+            if not motifs:
+                last_failed = EvalResult(feature_name=feat, status="failed", reason="STUMPY returned no valid candidate motifs")
+                continue
+            for cfg in cfgs:
+                try:
+                    r = _result_to_eval(feat, evaluate_motifs(motifs, curves_2d, base_df, cfg, common_config), cfg)
+                except Exception as exc:
+                    r = EvalResult(feature_name=feat, status="failed", reason=f"Exception: {exc!r}", config=cfg)
+                if r.is_success:
+                    if r.u_pval <= max_pval_gate:
+                        return r
+                    if best_fallback is None or r.u_pval < best_fallback.u_pval:
+                        best_fallback = r
+                else:
+                    last_failed = r
 
     return best_fallback or last_failed or EvalResult(feature_name=feat, status="failed", reason="empty_grid")
 
@@ -591,19 +620,6 @@ class TwoStageAgentHarness:
 
         return replay_state.pad_remaining_windows()
 
-    def _evaluate_windows(
-        self,
-        hf_enhanced: Optional[pl.LazyFrame],
-        dret_lf: pl.LazyFrame,
-        feature_names: List[str],
-        months: List[Union[int, List[int]]],
-    ) -> Dict[str, List[EvalResult]]:
-        if not months or not feature_names:
-            return {f: [] for f in feature_names}
-        if int(self.common_config.get("eval_procs", 1)) > 1 and len(months) > 1:
-            return self._evaluate_windows_parallel(hf_enhanced, dret_lf, feature_names, months)
-        return self._evaluate_windows_serial(hf_enhanced, dret_lf, feature_names, months)
-
     def _evaluate_windows_serial(
         self,
         hf_enhanced: Optional[pl.LazyFrame],
@@ -665,6 +681,19 @@ class TwoStageAgentHarness:
             replay_state.replay_month(w_tag, i, month_evals)
 
         return replay_state.pad_remaining_windows()
+    
+    def _evaluate_windows(
+        self,
+        hf_enhanced: Optional[pl.LazyFrame],
+        dret_lf: pl.LazyFrame,
+        feature_names: List[str],
+        months: List[Union[int, List[int]]],
+    ) -> Dict[str, List[EvalResult]]:
+        if not months or not feature_names:
+            return {f: [] for f in feature_names}
+        if int(self.common_config.get("eval_procs", 1)) > 1 and len(months) > 1:
+            return self._evaluate_windows_parallel(hf_enhanced, dret_lf, feature_names, months)
+        return self._evaluate_windows_serial(hf_enhanced, dret_lf, feature_names, months)
 
     def run(
         self,

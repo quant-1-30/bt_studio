@@ -1,5 +1,4 @@
 #! /usr/bin/env python3
-"""RL-driven Alpha feature mining flywheel, replay buffer, and persistent run store."""
 
 from __future__ import annotations
 
@@ -317,7 +316,6 @@ class RLFeatureFlywheel:
 
         cc = getattr(harness, "common_config", None) or {}
         self.max_depth = int(cc.get("max_depth", 4))
-        self._min_exploration_steps = int(cc.get("min_exploration_steps", 4))
        
         # LLM_WAIT_BUDGET_RESET=1
         self._wait_budget_reset = os.environ.get("LLM_WAIT_BUDGET_RESET", "0") == "1"
@@ -406,7 +404,13 @@ class RLFeatureFlywheel:
         if r.stage2_eval is None:
             return "STAGE2_NO_EVAL"
         reason = (r.stage2_eval.reason or "").lower()
-        return "STAGE2_TRIGGER" if "trigger" in reason else ("STAGE2_ECON" if ("excess" in reason or "economic" in reason) else "STAGE2_PVAL")
+        if "trigger" in reason:
+            return "STAGE2_TRIGGER"
+        if "contrast" in reason or "discriminat" in reason:
+            return "STAGE2_CONTRAST"
+        if "excess" in reason or "economic" in reason:
+            return "STAGE2_ECON"
+        return "STAGE2_PVAL"
 
     @classmethod
     def _failure_reason(cls, r: FeatureMiningResult) -> str:
@@ -558,35 +562,45 @@ class RLFeatureFlywheel:
     ) -> List[FeatureMiningResult]:
         all_results: List[FeatureMiningResult] = []
         barren_rounds = 0
-        remaining_steps = max(0, int(n_steps) - int(self._step_counter))
         required_new = max(1, int(min_new_success or 1))
-        min_explore = max(2, int(self._min_exploration_steps))
+        
+        # LLM_WAIT_BUDGET_RESET=1 --- caffeinate 7×24
+        max_steps = None if self._wait_budget_reset else max(0, int(n_steps))
+        executed = 0
+        consecutive_errors = 0
+        max_consecutive_errors = 10  # handover to launchd KeepAlive 
 
-        for _ in range(remaining_steps):
+        while max_steps is None or executed < max_steps:
             try:
                 results = self.step(target_description, hf_lf, dret_lf)
             except BudgetExceeded as e:
                 self._save_state(target_description)
                 # BudgetExceeded 只由 MeteredProvider.precheck 抛出, 故 llm_vendor 必是 MeteredProvider (有 .meter)
                 if self._wait_budget_reset:
-                    print(f"[Flywheel] exhauted: {e} waiting for budget reset...")
+                    print(f"[Flywheel] exhausted: {e}; waiting for budget reset...")
                     _wait_budget_reset(self.llm_vendor.meter)
                     continue
                 print(f"[Flywheel] exhausted: {e}; saving state and exiting (supervisor can resume)")
                 break
             except Exception as e:
-                print(f"[Flywheel] Step {self._step_counter} failed: {e}; recording and skipping")
+                executed += 1
+                consecutive_errors += 1
+                print(f"[Flywheel] Step {self._step_counter} failed "
+                      f"({consecutive_errors}/{max_consecutive_errors} consecutive): {e}")
                 self._save_state(target_description)
+                if consecutive_errors >= max_consecutive_errors:
+                    raise RuntimeError(f"flywheel: {consecutive_errors} consecutive step failures") from e
+                time.sleep(min(30.0, float(consecutive_errors) * 3.0))
                 continue
 
+            executed += 1
+            consecutive_errors = 0
             all_results.extend(results)
 
             if sum(1 for r in results if r.stage2_passed) >= required_new:
                 barren_rounds = 0
             else:
                 barren_rounds += 1
-                if barren_rounds >= 2 and self._step_counter >= min_explore:
-                    print(f"[Flywheel] {barren_rounds} no new feature, early stop (step {self._step_counter}/{n_steps})")
-                    break
+                print(f"[Flywheel] {barren_rounds} consecutive barren round(s) (step {self._step_counter}); continue mining")
 
         return all_results

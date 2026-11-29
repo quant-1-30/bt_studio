@@ -25,14 +25,15 @@ def _build_single_provider(name: str, **kwargs) -> BaseLLMProvider:
     if name == "dummy":
         return DummyProvider()
     if name == "zhipu" or name.startswith("glm"):
-        model = kwargs.get("model") or (name if name.startswith("glm-") else "glm-5.3")
+        model = (
+            kwargs.get("model")
+            or os.environ.get("ZHIPU_MODEL")
+        )
         return OpenAICompatibleProvider(
             api_key=kwargs.get("api_key")
-            or os.environ.get("ZHIPU_API_KEY")
-            or os.environ.get("LLM_API_KEY"),
+            or os.environ.get("ZHIPU_API_KEY"),
             base_url=kwargs.get("base_url")
             or os.environ.get("ZHIPU_BASE_URL")
-            or os.environ.get("LLM_BASE_URL")
             or "https://open.bigmodel.cn/api/paas/v4/",
             model=model,
         )
@@ -42,13 +43,21 @@ def _build_single_provider(name: str, **kwargs) -> BaseLLMProvider:
             base_url="https://api.moonshot.cn/v1",
             model=kwargs.get("model", "moonshot-v1-8k"),
         )
+    if name == "deepseek":
+        return OpenAICompatibleProvider(
+            api_key=kwargs.get("api_key") or os.environ.get("DEEPSEEK_API_KEY"),
+            base_url=kwargs.get("base_url")
+            or os.environ.get("DEEPSEEK_BASE_URL")
+            or "https://api.deepseek.com/v1",
+            model=kwargs.get("model") or os.environ.get("DEEPSEEK_MODEL")
+        )
     if name == "google":
         from .google import GoogleProvider
         return GoogleProvider(
             api_key=kwargs.get("api_key"),
             model=kwargs.get("model", DEFAULT_GOOGLE_MODEL),
         )
-    raise ValueError(f"未知的 LLM 提供商: {name}")
+    raise ValueError(f"unknown LLM provider: {name}")
 
 
 class FailoverLLMProvider(BaseLLMProvider):
