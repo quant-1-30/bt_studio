@@ -23,16 +23,16 @@
         <string>off</string>
         <key>RESUME</key>
         <string>auto</string>
-        <key>FROM_DATE</key>
-        <string>20220101</string>
-        <key>TO_DATE</key>
-        <string>20230630</string>
-        <key>N_SIDS</key>
-        <string>100</string>
         <key>AGENT_STEPS</key>
-        <string>6</string>
+        <string>500</string>
+        <key>LLM_PROVIDER</key>
+        <string>zhipu</string>
+        <key>LLM_FALLBACK_PROVIDER</key>
+        <string>kimi</string>
         <key>LLM_DAILY_TOKEN_BUDGET</key>
         <string>500000</string>
+        <key>LLM_WAIT_BUDGET_RESET</key>
+        <string>1</string>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>PYTHONUNBUFFERED</key>
@@ -40,7 +40,18 @@
     </dict>
 
     <key>RunAtLoad</key>
-    <false/>
+    <true/>
+
+    <!-- 7×24 连续挖掘: run_agent.py 持 caffeinate -i 阻止空闲休眠; LLM_WAIT_BUDGET_RESET=1
+         时预算耗尽不退出、等待次日预算重置后继续 (进程与 caffeinate 常驻)。RunAtLoad 开机/登录即起,
+         KeepAlive 负责崩溃(非0退出)自动拉起; 00:05 为兜底 (进程若意外干净退出时次日重启)。 -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>0</integer>
+        <key>Minute</key>
+        <integer>5</integer>
+    </dict>
 
     <!-- 仅在进程异常崩溃(非0退出)时由 launchd 自动拉起续跑(RESUME=auto) -->
     <key>KeepAlive</key>
